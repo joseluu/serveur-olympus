@@ -61,6 +61,22 @@ connecte** et s'arrête 10 s après le départ du dernier, pour ne pas vider la 
 Pendant une prise de vue, le liveview est **suspendu** (l'appareil ne peut pas faire les deux),
 puis reprend tout seul — la connexion HTTP du flux reste ouverte entre-temps.
 
+## Décompte de la prise de vue
+
+Le bouton **Prise de vue** ne déclenche pas immédiatement : un décompte de **3 secondes** laisse
+à l'invité le temps de poser. Le chiffre s'affiche en grand par-dessus la visée (qui reste
+visible), accompagné de **trois bips** — deux brefs, puis un plus aigu et plus long au moment du
+déclenchement.
+
+Le son est joué **sur l'appareil de l'invité**, pas sur le kiosque : c'est lui qui tient le
+téléphone et qui pose. Les trois bips sont programmés d'un coup sur l'horloge de la Web Audio
+API plutôt qu'avec des `setTimeout`, que le navigateur peut retarder — la cadence reste
+régulière même si la page est occupée.
+
+> L'audio n'est autorisé qu'à la suite d'un geste de l'utilisateur : le clic sur le bouton en est
+> un, donc les bips passent. En revanche, **un iPhone en mode silencieux ne les jouera pas** —
+> le décompte visuel, lui, fonctionne toujours.
+
 ## Impression et publication
 
 Sous la photo, un champ **prénom** et un bouton **Imprimer**. Un clic envoie la photo vers

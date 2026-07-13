@@ -43,6 +43,21 @@
       font-size: .9rem; color: #8b8c95; background: #000;
     }
     #voile.masque { display: none; }
+
+    /* Le decompte se superpose a la visee : l'invite continue de se voir pendant les 3 s. */
+    #decompte {
+      position: absolute; inset: 0; display: none;
+      align-items: center; justify-content: center;
+      font-size: clamp(5rem, 30vw, 11rem); font-weight: 700; color: #fff;
+      text-shadow: 0 0 30px rgba(0, 0, 0, .8);
+      background: rgba(0, 0, 0, .25); pointer-events: none;
+    }
+    #decompte.visible { display: flex; }
+    #decompte.pulse { animation: pulse .9s ease-out; }
+    @keyframes pulse {
+      from { transform: scale(1.45); opacity: .35; }
+      to   { transform: scale(1);    opacity: 1; }
+    }
     #photo {
       max-width: min(100%, 900px); max-height: 60vh;
       border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.5);
@@ -92,6 +107,7 @@
     <div id="cadre-live">
       <img id="live" alt="Visée en direct de l'appareil photo">
       <div id="voile">Connexion au flux…</div>
+      <div id="decompte" aria-live="assertive"></div>
     </div>
   </section>
 
@@ -129,6 +145,7 @@
     const dialogueDetail = document.getElementById('dialogue-detail');
     const dialogueOui = document.getElementById('dialogue-oui');
     const dialogueNon = document.getElementById('dialogue-non');
+    const decompte = document.getElementById('decompte');
     let photoCourante = null;
 
     function afficher(texte, erreur = false) {
@@ -185,8 +202,72 @@
       } catch { /* le flux se raccrochera tout seul */ }
     }, 3000);
 
+    // Bips du décompte, joués sur l'appareil de l'invité. L'AudioContext ne peut naître que
+    // d'un geste utilisateur : le clic sur le bouton en est un, on le crée donc à ce moment-là.
+    let audio = null;
+
+    function bip(quand, frequence = 880, duree = 0.12) {
+      if (!audio) return;
+      const oscillateur = audio.createOscillator();
+      const gain = audio.createGain();
+      oscillateur.frequency.value = frequence;
+      // Enveloppe : sans elle, le début et la fin du bip claquent.
+      gain.gain.setValueAtTime(0, quand);
+      gain.gain.linearRampToValueAtTime(0.25, quand + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0001, quand + duree);
+      oscillateur.connect(gain).connect(audio.destination);
+      oscillateur.start(quand);
+      oscillateur.stop(quand + duree + 0.02);
+    }
+
+    function decompteSonore() {
+      try {
+        audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+        if (audio.state === 'suspended') audio.resume();
+        // Les trois bips sont programmés d'un coup sur l'horloge audio : bien plus régulier
+        // qu'un setTimeout, que le navigateur peut retarder.
+        const t = audio.currentTime;
+        bip(t + 0, 880);
+        bip(t + 1, 880);
+        bip(t + 2, 1320, 0.3);  // le dernier, plus aigu et plus long : c'est le déclenchement
+      } catch {
+        // Audio refusé (navigateur silencieux, autorisation) : le décompte visuel suffit.
+      }
+    }
+
+    function decompteVisuel() {
+      return new Promise((termine) => {
+        let restant = 3;
+        decompte.classList.add('visible');
+        const afficheChiffre = () => {
+          decompte.textContent = restant;
+          decompte.classList.remove('pulse');
+          void decompte.offsetWidth;  // force le redémarrage de l'animation
+          decompte.classList.add('pulse');
+        };
+        afficheChiffre();
+        const minuteur = setInterval(() => {
+          restant -= 1;
+          if (restant === 0) {
+            clearInterval(minuteur);
+            decompte.textContent = '📸';
+            setTimeout(() => {
+              decompte.classList.remove('visible');
+              termine();
+            }, 350);
+            return;
+          }
+          afficheChiffre();
+        }, 1000);
+      });
+    }
+
     bouton.addEventListener('click', async () => {
       bouton.disabled = true;
+      afficher('Souriez…');
+      decompteSonore();
+      await decompteVisuel();
+
       afficher('Déclenchement, puis transfert de la photo…');
       voile.textContent = 'Prise de vue en cours…';
       voile.classList.remove('masque');
