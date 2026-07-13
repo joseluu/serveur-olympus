@@ -15,19 +15,40 @@ justifient le choix de LVQTY.
 """
 
 import logging
+import os
 import queue
+import re
 import threading
 import time
 from pathlib import Path
 from typing import Optional
 
 import requests
-from flask import Flask, Response, jsonify, render_template, url_for
+from flask import Flask, Response, jsonify, render_template, request, url_for
 from olympuswifi.camera import OlympusCamera, RequestError, ResultError
 from olympuswifi.liveview import LiveViewReceiver
 
+RACINE = Path(__file__).parent
 CAMERA_URL = "http://192.168.0.10/"
-PHOTOS_DIR = Path(__file__).parent / "static" / "photos"
+PHOTOS_DIR = RACINE / "static" / "photos"
+
+# Quand un invite fait imprimer une photo, elle part vers deux destinations independantes :
+#   - le serveur d'impression du kiosque (github.com/joseluu/serveur-impression) ;
+#   - le site des maries, ou elle apparait dans l'onglet "Kiosque" (voir docs/api_kiosque.md
+#     du site, resume dans le README).
+# L'echec de l'une n'empeche pas l'autre : le resultat est renvoye destination par destination.
+URL_IMPRESSION = os.environ.get("URL_IMPRESSION", "http://127.0.0.1:5001/api/impression")
+URL_SITE = os.environ.get(
+    "URL_SITE", "https://photos-mariage-lisa-damien.duckdns.org/api/kiosque/photo"
+)
+
+# Token d'acces au site des maries, dans un fichier a part pour etre changeable sans toucher
+# au code (et relu a chaque envoi : pas besoin de redemarrer le serveur).
+FICHIER_TOKEN = RACINE / "token-site.txt"
+
+# Une coupure reseau ne doit pas perdre une photo : on rejoue le meme envoi, avec le meme
+# external_id, ce que le site sait dedoublonner.
+TENTATIVES = 3
 
 # Port UDP sur lequel l'appareil diffuse le flux RTP.
 PORT_LIVEVIEW = 40000
@@ -289,8 +310,8 @@ def liste_images(cam: OlympusCamera):
         cam._action_end()
 
 
-def prend_une_photo() -> str:
-    """Declenche une prise de vue, rapatrie l'image et renvoie son URL locale."""
+def prend_une_photo() -> tuple[str, str]:
+    """Declenche une prise de vue, rapatrie l'image, renvoie (URL locale, nom du fichier)."""
     cam = camera()
 
     avant = {img.file_name for img in liste_images(cam)}
@@ -321,7 +342,163 @@ def prend_une_photo() -> str:
     # Un horodatage prefixe le nom pour eviter d'ecraser une photo au passage a P1010001.
     nom_local = f"{time.strftime('%Y%m%d-%H%M%S')}-{Path(nouvelle.file_name).name}"
     (PHOTOS_DIR / nom_local).write_bytes(contenu)
-    return url_for("static", filename=f"photos/{nom_local}")
+    return url_for("static", filename=f"photos/{nom_local}"), nom_local
+
+
+def token_site() -> str:
+    try:
+        return FICHIER_TOKEN.read_text().strip()
+    except OSError:
+        app.logger.error("Token du site illisible : %s", FICHIER_TOKEN)
+        return ""
+
+
+def horodatage_iso(nom_local: str) -> Optional[str]:
+    """Deduit la date de prise de vue du nom du fichier (prefixe AAAAMMJJ-HHMMSS).
+
+    C'est l'heure a laquelle *nous* avons recupere la photo. Le site accepte de s'en passer
+    (il retombe alors sur l'EXIF), mais l'horloge de l'appareil n'est pas forcement a l'heure.
+    """
+    m = re.match(r"(\d{8})-(\d{6})-", nom_local)
+    if not m:
+        return None
+    d, h = m.group(1), m.group(2)
+    return f"{d[:4]}-{d[4:6]}-{d[6:8]}T{h[:2]}:{h[2:4]}:{h[4:6]}"
+
+
+CAUSES = {
+    "ConnectionError": "connexion refusee",
+    "ConnectTimeout": "delai de connexion depasse",
+    "ReadTimeout": "pas de reponse a temps",
+    "SSLError": "erreur TLS",
+}
+
+
+def avec_reprises(envoi, quoi: str) -> dict:
+    """Rejoue `envoi` en cas d'erreur reseau ou 5xx. Les 4xx sont definitifs : on n'insiste pas."""
+    cause = ""
+    for tentative in range(1, TENTATIVES + 1):
+        try:
+            reponse = envoi()
+        except requests.RequestException as err:
+            nom = type(err).__name__
+            cause = CAUSES.get(nom, nom)
+            # Le detail complet part au journal ; l'invite, lui, n'a que faire d'une trace.
+            app.logger.warning("%s : tentative %d/%d — %s", quoi, tentative, TENTATIVES, err)
+        else:
+            if reponse.status_code < 500:
+                return {"reponse": reponse}
+            cause = f"HTTP {reponse.status_code}"
+            app.logger.warning("%s : tentative %d/%d — %s", quoi, tentative, TENTATIVES, cause)
+        if tentative < TENTATIVES:
+            time.sleep(2 * tentative)
+    return {"erreur": f"{quoi} injoignable ({cause}), abandon apres {TENTATIVES} tentatives."}
+
+
+def envoie_a_impression(chemin: Path, pseudo: str) -> dict:
+    resultat = avec_reprises(
+        lambda: requests.post(
+            URL_IMPRESSION,
+            files={"image": (chemin.name, chemin.read_bytes(), "image/jpeg")},
+            data={"pseudo": pseudo},
+            timeout=(10, 60),
+        ),
+        "Serveur d'impression",
+    )
+    if "erreur" in resultat:
+        return {"ok": False, "erreur": resultat["erreur"]}
+
+    reponse = resultat["reponse"]
+    try:
+        corps = reponse.json()
+    except ValueError:
+        corps = {}
+    if reponse.status_code not in (200, 202):
+        return {"ok": False, "erreur": corps.get("erreur", f"HTTP {reponse.status_code}")}
+    return {
+        "ok": True,
+        "numero": corps.get("numero"),
+        "position": corps.get("position"),
+        "imprimante": corps.get("imprimante"),
+    }
+
+
+def envoie_au_site(chemin: Path, nom_origine: str) -> dict:
+    """Depose la photo sur le site des maries (onglet Kiosque)."""
+    token = token_site()
+    if not token:
+        return {"ok": False, "erreur": "Token du site absent (token-site.txt)."}
+
+    # external_id stable et unique : il permet de rejouer un envoi apres une coupure sans
+    # creer de doublon cote site.
+    external_id = f"kiosque-{chemin.stem}"[:120]
+    champs = {"external_id": external_id, "original_name": nom_origine}
+    pris_le = horodatage_iso(chemin.name)
+    if pris_le:
+        champs["taken_at"] = pris_le
+
+    resultat = avec_reprises(
+        lambda: requests.post(
+            URL_SITE,
+            headers={"X-Access-Token": token},
+            files={"file": (nom_origine, chemin.read_bytes(), "image/jpeg")},
+            data=champs,
+            timeout=(10, 120),
+        ),
+        "Site des maries",
+    )
+    if "erreur" in resultat:
+        return {"ok": False, "erreur": resultat["erreur"], "external_id": external_id}
+
+    reponse = resultat["reponse"]
+    try:
+        corps = reponse.json()
+    except ValueError:
+        corps = {}
+    if not corps.get("ok"):
+        return {
+            "ok": False,
+            "erreur": corps.get("error", f"HTTP {reponse.status_code}"),
+            "external_id": external_id,
+        }
+    return {
+        "ok": True,
+        "id": corps.get("id"),
+        "external_id": external_id,
+        "doublon": bool(corps.get("duplicate")),
+        "url": corps.get("view_url") or corps.get("url"),
+    }
+
+
+@app.route("/api/imprimer", methods=["POST"])
+def api_imprimer():
+    """Envoie une photo deja prise vers l'imprimante ET vers le site des maries.
+
+    Corps JSON : {"photo": "<nom du fichier dans static/photos>", "pseudo": "<facultatif>"}
+    """
+    demande = request.get_json(silent=True) or {}
+    # Path(...).name neutralise toute tentative de remonter hors de static/photos.
+    nom = Path(str(demande.get("photo", ""))).name
+    chemin = PHOTOS_DIR / nom
+    if not nom or not chemin.is_file():
+        return jsonify({"erreur": f"Photo inconnue : {nom or '(vide)'}"}), 404
+
+    pseudo = re.sub(r"[\x00-\x1f\x7f]", "", str(demande.get("pseudo", "")).strip())[:40] or "anonyme"
+    # Le nom d'origine de l'appareil (P7130008.JPG), sans notre prefixe d'horodatage.
+    nom_origine = re.sub(r"^\d{8}-\d{6}-", "", nom)
+
+    impression = envoie_a_impression(chemin, pseudo)
+    site = envoie_au_site(chemin, nom_origine)
+    app.logger.info(
+        "Photo %s de '%s' -> impression %s, site %s",
+        nom, pseudo,
+        "OK" if impression["ok"] else f"ECHEC ({impression['erreur']})",
+        "OK" if site["ok"] else f"ECHEC ({site['erreur']})",
+    )
+
+    reussites = impression["ok"] + site["ok"]
+    code = 200 if reussites == 2 else 207 if reussites == 1 else 502
+    return jsonify({"photo": nom, "pseudo": pseudo, "impression": impression, "site": site}), code
 
 
 @app.route("/")
@@ -399,8 +576,8 @@ def prise_de_vue():
         # prise de vue plutot que de laisser olympuswifi le relancer a chaque appel de
         # liste_images() (soit jusqu'a 30 redemarrages pour une seule photo).
         tournait = liveview.suspend()
-        url = prend_une_photo()
-        return jsonify({"url": url})
+        url, fichier = prend_une_photo()
+        return jsonify({"url": url, "fichier": fichier})
     except (RequestError, ResultError, requests.RequestException, RuntimeError) as err:
         app.logger.exception("Echec de la prise de vue")
         oublie_camera()

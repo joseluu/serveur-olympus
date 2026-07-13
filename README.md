@@ -2,7 +2,8 @@
 
 Serveur web qui pilote un appareil photo **Olympus OM-D E-M10 Mark II** par WiFi : une page
 affiche la **visée en direct** de l'appareil et un bouton **Prise de vue** déclenche une photo,
-qui est aussitôt rapatriée et affichée sous le flux.
+qui est aussitôt rapatriée et affichée sous le flux. Un bouton **Imprimer** l'envoie ensuite à
+l'imprimante du kiosque et la publie sur le site des mariés.
 
 Conçu pour un usage type borne photo / mariage : l'appareil est posé sur un pied, et les invités
 déclenchent depuis leur smartphone en ouvrant la page.
@@ -59,6 +60,38 @@ connecte** et s'arrête 10 s après le départ du dernier, pour ne pas vider la 
 
 Pendant une prise de vue, le liveview est **suspendu** (l'appareil ne peut pas faire les deux),
 puis reprend tout seul — la connexion HTTP du flux reste ouverte entre-temps.
+
+## Impression et publication
+
+Sous la photo, un champ **prénom** et un bouton **Imprimer**. Un clic envoie la photo vers
+**deux destinations indépendantes** :
+
+1. le **serveur d'impression** du kiosque ([serveur-impression]), avec le prénom du demandeur ;
+2. le **site des mariés**, où elle apparaît dans l'onglet « Kiosque ».
+
+Les deux envois sont indépendants : **l'échec de l'un n'empêche pas l'autre**, et la page affiche
+le verdict de chacun. La route répond `200` si les deux ont réussi, `207` si une seule, `502` si
+aucune.
+
+En cas d'erreur réseau ou `5xx`, l'envoi est **rejoué** (3 tentatives, attente croissante). Le
+site est prévenu du rejeu par un `external_id` stable dérivé du nom du fichier : une photo
+renvoyée après une coupure n'y crée **pas de doublon** (il répond alors `duplicate: true`). Les
+erreurs `4xx` sont définitives et ne sont pas réessayées.
+
+Le **token du site** est lu dans le fichier **`token-site.txt`**, à la racine du projet, relu à
+chaque envoi : le changer ne demande pas de redémarrer le serveur. Les deux URL de destination
+se règlent par variables d'environnement, sans toucher au code :
+
+```bash
+URL_IMPRESSION=http://127.0.0.1:5001/api/impression \
+URL_SITE=https://…/api/kiosque/photo \
+./venv/bin/python app.py
+```
+
+> Le token livré est celui du QR code des tables — il est **partagé avec tous les invités** et
+> n'est donc pas un secret. Si le vôtre doit l'être, ne le versionnez pas.
+
+[serveur-impression]: https://github.com/joseluu/serveur-impression
 
 ## Installation
 
@@ -119,7 +152,8 @@ WantedBy=multi-user.target
 | `GET /liveview.jpg` | dernière trame en JPEG simple — repli pour les navigateurs qui digèrent mal le MJPEG multipart (Safari/iOS selon les versions) ; la page bascule dessus toute seule |
 | `GET /api/liveview` | état du flux, orientation du boîtier, résolution |
 | `GET /api/etat` | l'appareil photo est-il joignable ? |
-| `POST /api/prise-de-vue` | déclenche, rapatrie la photo, renvoie son URL |
+| `POST /api/prise-de-vue` | déclenche, rapatrie la photo, renvoie son URL et son nom |
+| `POST /api/imprimer` | envoie une photo déjà prise à l'imprimante **et** au site des mariés — corps JSON `{"photo": "<nom du fichier>", "pseudo": "<prénom>"}` |
 
 Les photos rapatriées sont écrites dans `static/photos/` (ignoré par git).
 

@@ -48,6 +48,24 @@
       border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.5);
     }
     #bloc-photo:not(.visible) { display: none; }
+
+    #barre-impression { display: flex; gap: .6rem; flex-wrap: wrap; justify-content: center; }
+    #pseudo {
+      background: #1c1d24; border: 1px solid #3a3b45; color: #e9e9ec;
+      border-radius: 999px; padding: .7rem 1.2rem; font-size: 1rem; min-width: 11rem;
+    }
+    #imprimer {
+      padding: .7rem 2rem; font-size: 1rem; font-weight: 600;
+      color: #fff; background: #2f81f7; border: none; border-radius: 999px;
+      cursor: pointer; transition: background .15s;
+    }
+    #imprimer:hover:not(:disabled) { background: #4b95ff; }
+    #imprimer:disabled { background: #4a4b52; cursor: progress; }
+    /* Chaque destination a son propre verdict : l'une peut reussir sans l'autre. */
+    #retour { margin: 0; min-height: 1.3rem; font-size: .9rem; text-align: center; color: #a9aab3; }
+    #retour .ok { color: #7ee787; }
+    #retour .ko { color: #ff8a84; }
+    #retour span { display: block; }
   </style>
 </head>
 <body>
@@ -66,6 +84,12 @@
   <section id="bloc-photo">
     <span class="titre-zone">Dernière photo</span>
     <img id="photo" alt="Dernière photo prise">
+    <div id="barre-impression">
+      <input id="pseudo" type="text" placeholder="Ton prénom" maxlength="40"
+             autocomplete="off" spellcheck="false">
+      <button id="imprimer">Imprimer</button>
+    </div>
+    <p id="retour"></p>
   </section>
 
   <script>
@@ -75,6 +99,10 @@
     const voile = document.getElementById('voile');
     const photo = document.getElementById('photo');
     const blocPhoto = document.getElementById('bloc-photo');
+    const imprimer = document.getElementById('imprimer');
+    const pseudo = document.getElementById('pseudo');
+    const retour = document.getElementById('retour');
+    let photoCourante = null;
 
     function afficher(texte, erreur = false) {
       message.textContent = texte;
@@ -140,7 +168,10 @@
         const donnees = await reponse.json();
         if (!reponse.ok) throw new Error(donnees.erreur || 'Erreur inconnue');
         photo.src = donnees.url;
+        photoCourante = donnees.fichier;
         blocPhoto.classList.add('visible');
+        retour.replaceChildren();
+        imprimer.disabled = false;
         afficher('Photo récupérée.');
       } catch (err) {
         afficher(err.message, true);
@@ -149,6 +180,47 @@
         // En MJPEG la connexion survit à la photo et le flux repart seul ; en mode
         // sondage les requêtes continuent. Rien à rebrancher, on lève juste le voile.
         voile.classList.add('masque');
+      }
+    });
+
+    // Une photo imprimée part vers deux destinations indépendantes : l'imprimante du kiosque
+    // et le site des mariés. On affiche le verdict de chacune, car l'une peut échouer seule.
+    function verdict(libelle, resultat) {
+      const ligne = document.createElement('span');
+      ligne.className = resultat.ok ? 'ok' : 'ko';
+      let detail;
+      if (!resultat.ok) {
+        detail = resultat.erreur;
+      } else if (libelle === 'Impression') {
+        detail = resultat.position
+          ? `en file, position ${resultat.position}`
+          : 'envoyée à l’imprimante';
+      } else {
+        detail = resultat.doublon ? 'déjà publiée sur le site' : 'publiée sur le site';
+      }
+      ligne.textContent = `${resultat.ok ? '✓' : '✗'} ${libelle} : ${detail}`;
+      return ligne;
+    }
+
+    imprimer.addEventListener('click', async () => {
+      if (!photoCourante) return;
+      imprimer.disabled = true;
+      retour.replaceChildren();
+      afficher('Envoi à l’imprimante et au site…');
+      try {
+        const reponse = await fetch('/api/imprimer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ photo: photoCourante, pseudo: pseudo.value }),
+        });
+        const d = await reponse.json();
+        if (!d.impression) throw new Error(d.erreur || 'Erreur inconnue');
+        retour.append(verdict('Impression', d.impression), verdict('Site des mariés', d.site));
+        afficher('');
+      } catch (err) {
+        afficher(err.message, true);
+      } finally {
+        imprimer.disabled = false;
       }
     });
   </script>
