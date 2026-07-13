@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Olympus &mdash; Prise de vue</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh;
+      display: flex; flex-direction: column; align-items: center;
+      gap: 1.25rem; padding: 2rem 1rem;
+      font-family: system-ui, sans-serif;
+      background: #14151a; color: #e9e9ec;
+    }
+    h1 { margin: 0; font-size: 1.5rem; font-weight: 600; }
+    #declencher {
+      padding: 1.1rem 3rem; font-size: 1.35rem; font-weight: 600;
+      color: #fff; background: #d9403a; border: none; border-radius: 999px;
+      cursor: pointer; transition: background .15s, transform .05s;
+    }
+    #declencher:hover:not(:disabled) { background: #ef524c; }
+    #declencher:active:not(:disabled) { transform: scale(.97); }
+    #declencher:disabled { background: #4a4b52; cursor: progress; }
+    #message { min-height: 1.4rem; font-size: .95rem; color: #a9aab3; text-align: center; }
+    #message.erreur { color: #ff8a84; }
+
+    section { display: flex; flex-direction: column; align-items: center; gap: .5rem; }
+    .titre-zone {
+      font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: #7c7d87;
+    }
+    /* La zone garde le ratio 4/3 du liveview : le cadre ne saute pas quand le flux
+       demarre, s'interrompt le temps d'une prise de vue, puis reprend. */
+    #cadre-live {
+      position: relative; width: min(100%, 640px); aspect-ratio: 4 / 3;
+      display: flex; align-items: center; justify-content: center;
+      background: #000; border: 1px solid #2c2d35; border-radius: 10px; overflow: hidden;
+    }
+    #live { width: 100%; height: 100%; object-fit: contain; transition: transform .2s; }
+    #voile {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      font-size: .9rem; color: #8b8c95; background: #000;
+    }
+    #voile.masque { display: none; }
+    #photo {
+      max-width: min(100%, 900px); max-height: 60vh;
+      border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.5);
+    }
+    #bloc-photo:not(.visible) { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Appareil photo Olympus</h1>
+  <button id="declencher">Prise de vue</button>
+  <p id="message"></p>
+
+  <section>
+    <span class="titre-zone">Visée en direct</span>
+    <div id="cadre-live">
+      <img id="live" alt="Visée en direct de l'appareil photo">
+      <div id="voile">Connexion au flux…</div>
+    </div>
+  </section>
+
+  <section id="bloc-photo">
+    <span class="titre-zone">Dernière photo</span>
+    <img id="photo" alt="Dernière photo prise">
+  </section>
+
+  <script>
+    const bouton = document.getElementById('declencher');
+    const message = document.getElementById('message');
+    const live = document.getElementById('live');
+    const voile = document.getElementById('voile');
+    const photo = document.getElementById('photo');
+    const blocPhoto = document.getElementById('bloc-photo');
+
+    function afficher(texte, erreur = false) {
+      message.textContent = texte;
+      message.classList.toggle('erreur', erreur);
+    }
+
+    // Le flux MJPEG (multipart/x-mixed-replace) est decode nativement par le navigateur :
+    // une simple <img> suffit, aucune conversion cote client. Safari/iOS le digere mal
+    // selon les versions, d'où le repli : on interroge alors /liveview.jpg 5 fois par
+    // seconde. Mêmes JPEG, toujours aucun transcodage, juste plus de requêtes HTTP.
+    const PERIODE = 200;
+    let mode = 'mjpeg';
+    let sondeur = null;
+
+    function brancherFlux() {
+      clearInterval(sondeur);
+      sondeur = null;
+      mode = 'mjpeg';
+      live.src = '/liveview.mjpg?t=' + Date.now();
+      // Si rien ne s'affiche en 6 s, c'est que le navigateur ne suit pas : on bascule.
+      setTimeout(() => {
+        if (mode === 'mjpeg' && !live.complete) basculerEnSondage();
+      }, 6000);
+    }
+
+    function basculerEnSondage() {
+      if (mode === 'sondage') return;
+      mode = 'sondage';
+      voile.textContent = 'Flux image par image…';
+      const suivante = () => { live.src = '/liveview.jpg?t=' + Date.now(); };
+      sondeur = setInterval(suivante, PERIODE);
+      suivante();
+    }
+
+    live.addEventListener('load', () => voile.classList.add('masque'));
+    live.addEventListener('error', () => {
+      if (mode === 'mjpeg') {
+        basculerEnSondage();
+      } else {
+        voile.textContent = 'Flux interrompu, nouvelle tentative…';
+        voile.classList.remove('masque');
+      }
+    });
+    brancherFlux();
+
+    // L'orientation voyage dans l'extension RTP, pas dans le JPEG : on la relit
+    // periodiquement et on pivote l'image en CSS, ce qui evite de reencoder le flux.
+    const ROTATION = { 1: 0, 3: 180, 6: 90, 8: 270 };
+    setInterval(async () => {
+      try {
+        const { orientation } = await (await fetch('/api/liveview')).json();
+        live.style.transform = `rotate(${ROTATION[orientation] ?? 0}deg)`;
+      } catch { /* le flux se raccrochera tout seul */ }
+    }, 3000);
+
+    bouton.addEventListener('click', async () => {
+      bouton.disabled = true;
+      afficher('Déclenchement, puis transfert de la photo…');
+      voile.textContent = 'Prise de vue en cours…';
+      voile.classList.remove('masque');
+      try {
+        const reponse = await fetch('/api/prise-de-vue', { method: 'POST' });
+        const donnees = await reponse.json();
+        if (!reponse.ok) throw new Error(donnees.erreur || 'Erreur inconnue');
+        photo.src = donnees.url;
+        blocPhoto.classList.add('visible');
+        afficher('Photo récupérée.');
+      } catch (err) {
+        afficher(err.message, true);
+      } finally {
+        bouton.disabled = false;
+        // En MJPEG la connexion survit à la photo et le flux repart seul ; en mode
+        // sondage les requêtes continuent. Rien à rebrancher, on lève juste le voile.
+        voile.classList.add('masque');
+      }
+    });
+  </script>
+</body>
+</html>

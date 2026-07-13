@@ -1,0 +1,3 @@
+# Le projet tourne sous Linux : on garde des fins de ligne LF dans le depot,
+# meme lorsqu'il est manipule depuis Windows (un run.sh en CRLF ne demarre pas).
+* text=auto eol=lf
