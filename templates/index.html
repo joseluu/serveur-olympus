@@ -66,6 +66,20 @@
     #retour .ok { color: #7ee787; }
     #retour .ko { color: #ff8a84; }
     #retour span { display: block; }
+
+    dialog {
+      border: 1px solid #3a3b45; border-radius: 12px; padding: 1.5rem;
+      background: #1c1d24; color: #e9e9ec; max-width: min(92vw, 26rem);
+    }
+    dialog::backdrop { background: rgba(0, 0, 0, .65); }
+    dialog h2 { margin: 0 0 .6rem; font-size: 1.15rem; }
+    dialog p { margin: 0 0 1.25rem; color: #a9aab3; font-size: .95rem; }
+    dialog .actions { display: flex; gap: .6rem; justify-content: flex-end; flex-wrap: wrap; }
+    dialog button {
+      padding: .6rem 1.2rem; font-size: .95rem; font-weight: 600; border: none;
+      border-radius: 999px; cursor: pointer; background: #2f81f7; color: #fff;
+    }
+    dialog button.secondaire { background: transparent; border: 1px solid #4a4b52; color: #b9bac3; }
   </style>
 </head>
 <body>
@@ -80,6 +94,15 @@
       <div id="voile">Connexion au flux…</div>
     </div>
   </section>
+
+  <dialog id="dialogue-double">
+    <h2>Imprimer un deuxième exemplaire ?</h2>
+    <p id="dialogue-detail"></p>
+    <div class="actions">
+      <button id="dialogue-non" class="secondaire" autofocus>Non, annuler</button>
+      <button id="dialogue-oui">Oui, imprimer à nouveau</button>
+    </div>
+  </dialog>
 
   <section id="bloc-photo">
     <span class="titre-zone">Dernière photo</span>
@@ -102,6 +125,10 @@
     const imprimer = document.getElementById('imprimer');
     const pseudo = document.getElementById('pseudo');
     const retour = document.getElementById('retour');
+    const dialogueDouble = document.getElementById('dialogue-double');
+    const dialogueDetail = document.getElementById('dialogue-detail');
+    const dialogueOui = document.getElementById('dialogue-oui');
+    const dialogueNon = document.getElementById('dialogue-non');
     let photoCourante = null;
 
     function afficher(texte, erreur = false) {
@@ -202,20 +229,55 @@
       return ligne;
     }
 
+    // Le serveur refuse (409) un second envoi de la même photo dans la minute, tant qu'on n'a
+    // pas confirmé : on demande alors à l'invité s'il veut vraiment un deuxième exemplaire.
+    function demandeConfirmation(detail) {
+      dialogueDetail.textContent = detail;
+      dialogueDouble.showModal();
+      return new Promise((resoudre) => {
+        dialogueDouble.addEventListener(
+          'close',
+          () => resoudre(dialogueDouble.returnValue === 'oui'),
+          { once: true },
+        );
+      });
+    }
+    dialogueOui.addEventListener('click', () => dialogueDouble.close('oui'));
+    dialogueNon.addEventListener('click', () => dialogueDouble.close('non'));
+
+    async function envoieImpression(confirmer) {
+      const reponse = await fetch('/api/imprimer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ photo: photoCourante, pseudo: pseudo.value, confirmer }),
+      });
+      return { statut: reponse.status, corps: await reponse.json() };
+    }
+
     imprimer.addEventListener('click', async () => {
       if (!photoCourante) return;
       imprimer.disabled = true;
       retour.replaceChildren();
       afficher('Envoi à l’imprimante et au site…');
       try {
-        const reponse = await fetch('/api/imprimer', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ photo: photoCourante, pseudo: pseudo.value }),
-        });
-        const d = await reponse.json();
-        if (!d.impression) throw new Error(d.erreur || 'Erreur inconnue');
-        retour.append(verdict('Impression', d.impression), verdict('Site des mariés', d.site));
+        let { statut, corps } = await envoieImpression(false);
+
+        if (statut === 409 && corps.confirmation_requise) {
+          afficher('');
+          const secondes = corps.secondes_depuis;
+          const oui = await demandeConfirmation(
+            `Cette photo a déjà été envoyée à l’impression il y a ${secondes} seconde${secondes > 1 ? 's' : ''}.`,
+          );
+          if (!oui) {
+            afficher('Impression annulée.');
+            return;
+          }
+          afficher('Envoi du deuxième exemplaire…');
+          ({ statut, corps } = await envoieImpression(true));
+        }
+
+        if (!corps.impression) throw new Error(corps.erreur || 'Erreur inconnue');
+        retour.append(verdict('Impression', corps.impression), verdict('Site des mariés', corps.site));
         afficher('');
       } catch (err) {
         afficher(err.message, true);

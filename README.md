@@ -78,6 +78,19 @@ site est prévenu du rejeu par un `external_id` stable dérivé du nom du fichie
 renvoyée après une coupure n'y crée **pas de doublon** (il répond alors `duplicate: true`). Les
 erreurs `4xx` sont définitives et ne sont pas réessayées.
 
+### Garde contre le double exemplaire
+
+Une photo réimprimée **moins de 60 secondes** après son dernier envoi provoque une boîte de
+dialogue : *« Imprimer un deuxième exemplaire ? »*. Le délai se **réarme** à chaque envoi
+accepté, y compris celui qu'on vient de confirmer.
+
+La garde est **côté serveur** (`409` + `{"confirmation_requise": true}`, levé par
+`{"confirmer": true}`), pas seulement dans la page : elle survit ainsi à un rechargement du
+navigateur et vaut aussi lorsque deux téléphones visent la même photo. Elle est **par photo** :
+imprimer une autre photo dans la minute ne demande aucune confirmation.
+
+### Token et destinations
+
 Le **token du site** est lu dans le fichier **`token-site.txt`**, à la racine du projet, relu à
 chaque envoi : le changer ne demande pas de redémarrer le serveur. Les deux URL de destination
 se règlent par variables d'environnement, sans toucher au code :

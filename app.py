@@ -50,6 +50,13 @@ FICHIER_TOKEN = RACINE / "token-site.txt"
 # external_id, ce que le site sait dedoublonner.
 TENTATIVES = 3
 
+# Garde-fou contre le double-clic : si la meme photo est renvoyee a l'impression moins de
+# DELAI_DOUBLE secondes apres le dernier envoi, on refuse (409) tant que l'appelant n'a pas
+# confirme vouloir un second exemplaire. Le delai se rearme a chaque envoi accepte.
+# La garde est ici, et pas seulement dans la page : elle survit ainsi a un rechargement du
+# navigateur et vaut aussi quand deux telephones visent la meme photo.
+DELAI_DOUBLE = 60.0
+
 # Port UDP sur lequel l'appareil diffuse le flux RTP.
 PORT_LIVEVIEW = 40000
 
@@ -79,6 +86,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 # L'appareil photo ne traite qu'un dialogue a la fois : on serialise les prises de vue.
 _verrou_photo = threading.Lock()
+
+# Derniere impression de chaque photo (horloge monotone), pour la garde anti-double-clic.
+_dernieres_impressions: dict[str, float] = {}
+_verrou_impressions = threading.Lock()
 _camera: Optional[OlympusCamera] = None
 
 
@@ -474,7 +485,9 @@ def envoie_au_site(chemin: Path, nom_origine: str) -> dict:
 def api_imprimer():
     """Envoie une photo deja prise vers l'imprimante ET vers le site des maries.
 
-    Corps JSON : {"photo": "<nom du fichier dans static/photos>", "pseudo": "<facultatif>"}
+    Corps JSON : {"photo": "<nom du fichier dans static/photos>",
+                  "pseudo": "<facultatif>",
+                  "confirmer": true}   <- pour assumer un second exemplaire (voir DELAI_DOUBLE)
     """
     demande = request.get_json(silent=True) or {}
     # Path(...).name neutralise toute tentative de remonter hors de static/photos.
@@ -482,6 +495,18 @@ def api_imprimer():
     chemin = PHOTOS_DIR / nom
     if not nom or not chemin.is_file():
         return jsonify({"erreur": f"Photo inconnue : {nom or '(vide)'}"}), 404
+
+    with _verrou_impressions:
+        depuis = time.monotonic() - _dernieres_impressions.get(nom, -DELAI_DOUBLE)
+        if depuis < DELAI_DOUBLE and not demande.get("confirmer"):
+            return jsonify({
+                "photo": nom,
+                "confirmation_requise": True,
+                "message": "Cette photo vient d'etre envoyee a l'impression.",
+                "secondes_depuis": round(depuis),
+            }), 409
+        # Envoi accepte : le delai se rearme, y compris quand on confirme un second exemplaire.
+        _dernieres_impressions[nom] = time.monotonic()
 
     pseudo = re.sub(r"[\x00-\x1f\x7f]", "", str(demande.get("pseudo", "")).strip())[:40] or "anonyme"
     # Le nom d'origine de l'appareil (P7130008.JPG), sans notre prefixe d'horodatage.
