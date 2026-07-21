@@ -161,10 +161,13 @@
     let mode = 'mjpeg';
     let sondeur = null;
 
+    let derniereImage = Date.now();
+
     function brancherFlux() {
       clearInterval(sondeur);
       sondeur = null;
       mode = 'mjpeg';
+      derniereImage = Date.now();  // laisse au flux le temps de s'etablir
       live.src = '/liveview.mjpg?t=' + Date.now();
       // Si rien ne s'affiche en 6 s, c'est que le navigateur ne suit pas : on bascule.
       setTimeout(() => {
@@ -181,7 +184,26 @@
       suivante();
     }
 
-    live.addEventListener('load', () => voile.classList.add('masque'));
+    live.addEventListener('load', () => {
+      derniereImage = Date.now();
+      voile.classList.add('masque');
+    });
+
+    // Chien de garde. Le seul declencheur de reconnexion etait l'evenement 'error' —
+    // structurellement aveugle au cas le plus frequent : quand le flux multipart se
+    // termine *proprement* (appareil suspendu, delai de grace ecoule), le navigateur
+    // n'emet pas d'erreur, il garde la derniere image affichee. La visee se figeait
+    // alors pour de bon, avec une page d'apparence normale. On surveille donc l'arrivee
+    // effective des images, seul signe qui ne ment pas. Ce garde-fou sert aussi de
+    // chemin de retour vers le MJPEG : sans lui, un repli en sondage etait definitif.
+    setInterval(() => {
+      if (Date.now() - derniereImage > 8000) {
+        voile.textContent = 'Reconnexion…';
+        voile.classList.remove('masque');
+        brancherFlux();
+      }
+    }, 5000);
+
     live.addEventListener('error', () => {
       if (mode === 'mjpeg') {
         basculerEnSondage();

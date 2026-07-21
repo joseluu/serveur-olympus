@@ -192,21 +192,44 @@ class Liveview:
             target=self._recepteur.receive_packets, args=[PORT_LIVEVIEW], daemon=True
         )
         self._fil.start()
-        camera().start_liveview(port=PORT_LIVEVIEW, lvqty=LVQTY)
+        # Un demarrage a moitie fait est pire qu'un echec franc : le fil de reception
+        # tient deja le port UDP 40000, mais _actif reste False si l'appareil refuse le
+        # mode rec (503 quand il est occupe). _arrete() ne libere alors jamais ce fil, et
+        # toute tentative suivante meurt en EADDRINUSE -- la visee reste morte jusqu'au
+        # redemarrage du service. On defait donc explicitement ce qu'on vient de faire.
+        try:
+            camera().start_liveview(port=PORT_LIVEVIEW, lvqty=LVQTY)
+        except BaseException:
+            self._libere_recepteur()
+            raise
         self._actif = True
         app.logger.info("Liveview demarre (%s, port UDP %d)", LVQTY, PORT_LIVEVIEW)
 
+    def _libere_recepteur(self) -> None:
+        """Ferme le fil de reception et rend le port UDP, quel que soit l'etat affiche."""
+        if self._recepteur is not None:
+            try:
+                self._recepteur.shut_down()
+            except Exception:
+                app.logger.warning("Fermeture du recepteur liveview impossible", exc_info=True)
+        if self._fil is not None:
+            self._fil.join(timeout=3)
+            if self._fil.is_alive():
+                app.logger.error("Le fil de reception liveview refuse de s'arreter")
+        self._recepteur = None
+        self._fil = None
+
     def _arrete(self) -> None:
         if not self._actif:
+            # Meme "a l'arret", un recepteur peut trainer (demarrage interrompu en cours
+            # de route) : on le libere quand meme, sinon le port reste pris pour de bon.
+            self._libere_recepteur()
             return
         try:
             camera().stop_liveview()
         except (RequestError, ResultError, requests.RequestException):
             app.logger.warning("Arret du liveview : l'appareil n'a pas repondu")
-        if self._recepteur is not None:
-            self._recepteur.shut_down()
-        if self._fil is not None:
-            self._fil.join(timeout=3)
+        self._libere_recepteur()
         self._actif = False
         with self._cond:
             self._trame = None
@@ -302,6 +325,14 @@ class Liveview:
     @property
     def actif(self) -> bool:
         return self._actif
+
+    @property
+    def spectateurs(self) -> int:
+        return self._spectateurs
+
+    @property
+    def numero(self) -> int:
+        return self._numero
 
 
 liveview = Liveview()
@@ -538,7 +569,17 @@ def etat():
 
 @app.route("/api/liveview")
 def etat_liveview():
-    return jsonify({"actif": liveview.actif, "orientation": liveview.orientation, "lvqty": LVQTY})
+    return jsonify(
+        {
+            "actif": liveview.actif,
+            "orientation": liveview.orientation,
+            "lvqty": LVQTY,
+            # Expose pour le diagnostic : un compteur qui ne redescend jamais a zero
+            # signale des spectateurs fantomes, donc un flux qui ne s'eteindra jamais.
+            "spectateurs": liveview.spectateurs,
+            "trames": liveview.numero,
+        }
+    )
 
 
 @app.route("/liveview.mjpg")
@@ -546,8 +587,15 @@ def flux_liveview():
     if not liveview.actif and not appareil_joignable():
         return jsonify({"erreur": "Appareil photo injoignable en 192.168.0.10."}), 503
 
-    def flux():
+    # On demarre avant de construire la Response : une erreur ici doit devenir un 503
+    # lisible, pas une exception au milieu d'un flux dont les en-tetes 200 sont partis.
+    try:
         liveview.entre()
+    except (RequestError, ResultError, requests.RequestException, OSError) as e:
+        app.logger.warning("Demarrage du liveview impossible : %s", e)
+        return jsonify({"erreur": "L'appareil photo n'a pas pu demarrer la visee."}), 503
+
+    def flux():
         try:
             yield from liveview.trames()
         finally:
@@ -574,7 +622,11 @@ def image_liveview():
     # sonder a chaque image, ce serait 5 requetes HTTP de plus par seconde vers la camera.
     if not liveview.actif and not appareil_joignable():
         return jsonify({"erreur": "Appareil photo injoignable en 192.168.0.10."}), 503
-    liveview.entre()
+    try:
+        liveview.entre()
+    except (RequestError, ResultError, requests.RequestException, OSError) as e:
+        app.logger.warning("Demarrage du liveview impossible : %s", e)
+        return jsonify({"erreur": "L'appareil photo n'a pas pu demarrer la visee."}), 503
     try:
         trame = liveview.derniere_trame()
     finally:
