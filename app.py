@@ -75,6 +75,8 @@ FPS = 5
 
 # Delai de grace avant de couper le flux quand plus personne ne regarde : evite
 # d'arreter/relancer le liveview a chaque rechargement de page.
+# Compteur d'octets libres de l'appareil : entier 32 bits, sature au-dela de 4 Go.
+SATURATION_CAPACITE = 0xFFFFFFFF
 GRACE_ARRET = 10.0
 
 # Au-dela de ce silence de l'appareil, on rend la main au navigateur, qui se rebranchera.
@@ -385,6 +387,44 @@ def prend_une_photo() -> tuple[str, str]:
     nom_local = f"{time.strftime('%Y%m%d-%H%M%S')}-{Path(nouvelle.file_name).name}"
     (PHOTOS_DIR / nom_local).write_bytes(contenu)
     return url_for("static", filename=f"photos/{nom_local}"), nom_local
+
+
+def etat_carte() -> dict:
+    """Inventaire de la carte de l'appareil : fichiers, place occupee, place libre.
+
+    get_unusedcapacity renvoie un nombre d'octets sur 32 bits, qui sature a 0xFFFFFFFF
+    des que plus de 4 Go sont libres -- observe avec une carte quasi vide. La valeur ne
+    devient donc exploitable qu'en approchant du remplissage, ce qui tombe bien : c'est
+    le seul moment ou elle nous interesse. Tant qu'elle sature, on sait au moins qu'il
+    reste plus de 4 Go, soit largement de quoi tenir une soiree.
+    """
+    cam = camera()
+    if not cam._action_begin(OlympusCamera.CamMode.PLAY):
+        raise RuntimeError("L'appareil photo est occupe : inventaire de la carte impossible.")
+    try:
+        images = cam.list_images()
+        brut = cam.send_command("get_unusedcapacity").text
+    finally:
+        cam._action_end()
+
+    trouve = re.search(r"<unused>(\d+)</unused>", brut)
+    libres = int(trouve.group(1)) if trouve else None
+    sature = libres == SATURATION_CAPACITE
+    return {
+        "fichiers": len(images),
+        "octets_utilises": sum(img.file_size for img in images),
+        "octets_libres": None if sature else libres,
+        "sature": sature,
+    }
+
+
+@app.route("/api/carte")
+def api_carte():
+    try:
+        return jsonify(etat_carte())
+    except (RequestError, ResultError, requests.RequestException, RuntimeError) as e:
+        app.logger.warning("Inventaire de la carte impossible : %s", e)
+        return jsonify({"erreur": str(e)}), 503
 
 
 def token_site() -> str:
